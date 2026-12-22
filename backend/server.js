@@ -7,6 +7,8 @@ import nodemailer from "nodemailer";
 import { randomUUID } from "node:crypto";
 
 import Booking from "./Booking.js";
+import { individualSchedule, availableSlots, reservationKeys } from "./lib/availability.js";
+import { mountCatalog, initCatalog, getService, getStylists, eligible, bookingStylistId, bookingStylistName, legacyStylistId, isTime, isDate } from "./lib/catalog.js";
 
 dotenv.config();
 
@@ -505,6 +507,7 @@ Your appointment is confirmed.
 
 Service:
 ${booking.serviceCategory} — ${booking.serviceName}
+Stylist: ${bookingStylistName(booking)}
 
 Date:
 ${booking.date}
@@ -521,6 +524,7 @@ ${STUDIO_ADDRESS}
 ${SITE_URL}
 `;
 
+  const escapeHtml = value => String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const html = `
     <div style="font-family: Arial, sans-serif; line-height: 1.5;">
       <h2>
@@ -528,15 +532,17 @@ ${SITE_URL}
       </h2>
 
       <p>
-        Hi ${booking.name},
+        Hi ${escapeHtml(booking.name)},
         thanks for booking with us.
       </p>
 
       <p>
         <strong>Service:</strong><br>
-        ${booking.serviceCategory}
+        ${escapeHtml(booking.serviceCategory)}
         —
-        ${booking.serviceName}
+        ${escapeHtml(booking.serviceName)}
+      </p>
+      <p><strong>Stylist:</strong> ${escapeHtml(bookingStylistName(booking))}
       </p>
 
       <p>
@@ -629,74 +635,6 @@ let SpecialRuleModelReady =
 /* =====================================================
    GET BOOKINGS FOR DATE
 ===================================================== */
-
-async function getBookingsForDate(
-  date,
-  bookingType = "regular"
-) {
-  const type =
-    bookingType === "nails"
-      ? "nails"
-      : "regular";
-
-  if (!useDb()) {
-    return DEV_BOOKINGS.filter(
-      (booking) =>
-        booking.date ===
-          date &&
-        (
-          booking.bookingType ||
-          "regular"
-        ) === type &&
-        booking.status !==
-          "cancelled"
-    );
-  }
-
-  if (
-    type === "regular"
-  ) {
-    return Booking.find({
-      date,
-
-      status: {
-        $ne:
-          "cancelled",
-      },
-
-      $or: [
-        {
-          bookingType:
-            "regular",
-        },
-
-        {
-          bookingType: {
-            $exists:
-              false,
-          },
-        },
-
-        {
-          bookingType:
-            null,
-        },
-      ],
-    }).lean();
-  }
-
-  return Booking.find({
-    date,
-
-    bookingType:
-      type,
-
-    status: {
-      $ne:
-        "cancelled",
-    },
-  }).lean();
-}
 
 /* =====================================================
    BOOKING END TIME
@@ -865,31 +803,6 @@ function isBlockedTime(
    CHECK BOOKING CONFLICT
 ===================================================== */
 
-async function hasBookingConflict(
-  date,
-  bookingType,
-  start,
-  end
-) {
-  const bookings =
-    await getBookingsForDate(
-      date,
-      bookingType
-    );
-
-  return bookings.some(
-    (booking) =>
-      overlap(
-        start,
-        end,
-        booking.time,
-        getBookingEndTime(
-          booking
-        )
-      )
-  );
-}
-
 /* =====================================================
    ROOT
 ===================================================== */
@@ -1011,689 +924,81 @@ app.get(
    PUBLIC AVAILABILITY
 ===================================================== */
 
-app.get(
-  "/api/availability",
-  async (req, res) => {
-    try {
-      const {
-        date,
-        serviceId,
+// Catalog endpoints use the same server-side administrator guard as the calendar.
+mountCatalog(app, requireAdmin);
 
-        bookingType =
-          "regular",
-      } = req.query;
+async function stylistSchedule(date, stylist, type) {
+  return individualSchedule(date,stylist,await resolveDaySchedule(date,type));
+}
 
-      if (
-        !date ||
-        !serviceId
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Missing date or serviceId",
-          });
+async function activeDayBookings(date) {
+  if (process.env.MONGO_URI && !useDb()) throw Object.assign(new Error("Booking database unavailable"),{status:503});
+  return useDb() ? Booking.find({date,status:{$ne:"cancelled"}}).lean() : DEV_BOOKINGS.filter(b=>b.date===date&&b.status!=="cancelled");
+}
+
+async function candidates(service, id) {
+  const stylists=(await getStylists()).filter(s=>eligible(s,service));
+  // Legacy clients omitted stylistId: keep the original regular/nail assignment.
+  const wanted=id || legacyStylistId(service.bookingType);
+  return wanted==="any" ? stylists : stylists.filter(s=>s.id===wanted);
+}
+async function slotsFor(date, service, stylist, bookings) {
+  return availableSlots(await stylistSchedule(date,stylist,service.bookingType),service.durationMinutes,stylist.id,bookings,getBookingEndTime);
+}
+app.get("/api/availability",async(req,res)=>{
+  try{
+    const {date,serviceId,stylistId}=req.query;
+    if(!isDate(date)||typeof serviceId!=="string") return res.status(400).json({error:"Valid date and service required"});
+    const service=await getService(serviceId);
+    if(!service) return res.status(400).json({error:"Unknown or inactive service"});
+    const stylists=await candidates(service,stylistId);
+    const bookings=await activeDayBookings(date);
+    const lists=await Promise.all(stylists.map(s=>slotsFor(date,service,s,bookings)));
+    return res.json({date,serviceId,bookingType:service.bookingType,duration:service.durationMinutes,slots:[...new Set(lists.flat())].sort()});
+  }catch(error){return res.status(error.status||500).json({error:error.status?error.message:"Failed to load availability"});}
+});
+
+// Serializes local check-and-create operations (including memory development mode).
+// MongoDB's unique slotKeys index also guards concurrent writes by separate processes.
+let bookingQueue=Promise.resolve();
+function createAppointment(admin) {
+  return async(req,res)=>{
+    const operation=bookingQueue.then(async()=>{
+      const {name,phone,email="",serviceId,stylistId,date,time}=req.body||{};
+      if (![name,phone,serviceId].every(v=>typeof v==="string"&&v.trim()) ||
+          typeof email!=="string" || (!admin&&!email.trim()) || !isDate(date) || !isTime(time)) {
+        return res.status(400).json({error:"Valid name, phone, service, date, time and customer email required"});
       }
-
-      const type =
-        bookingType ===
-        "nails"
-          ? "nails"
-          : "regular";
-
-      const duration =
-        DURATION_BY_ID[
-          serviceId
-        ];
-
-      if (!duration) {
-        return res
-          .status(400)
-          .json({
-            error:
-              `Unknown serviceId ${serviceId}`,
-          });
+      const service=await getService(serviceId);
+      if(!service) return res.status(400).json({error:"Unknown or inactive service"});
+      const stylists=await candidates(service,stylistId);
+      const bookings=await activeDayBookings(date);
+      for (const stylist of stylists) {
+        if(!(await slotsFor(date,service,stylist,bookings)).includes(time)) continue;
+        const endTime=addMinutes(time,service.durationMinutes);
+        // Minute keys support existing irregular service durations and opening times.
+        const slotKeys=reservationKeys(stylist.id,date,time,service.durationMinutes);
+        const doc={name:name.trim(),phone:phone.trim(),...(email.trim()?{email:email.trim()}:{}),
+          serviceId:service.id,serviceName:service.name,serviceCategory:service.category,bookingType:service.bookingType,
+          stylistId:stylist.id,stylistName:stylist.name,priceAtBooking:service.price,date,time,endTime,durationMinutes:service.durationMinutes,status:"confirmed",slotKeys};
+        let booking;
+        try {
+          if(useDb()) booking=await Booking.create(doc);
+          else {booking={_id:randomUUID(),...doc,createdAt:new Date(),updatedAt:new Date()}; DEV_BOOKINGS.push(booking);}
+        } catch(error) {if(error.code===11000) continue;throw error;}
+        if(doc.email) sendBookingConfirmation(booking).catch(error=>console.error("Email failed:",error.message));
+        const result=booking.toObject?booking.toObject():{...booking};
+        delete result.slotKeys;
+        return res.status(201).json({success:true,booking:result});
       }
-
-      const schedule =
-        await resolveDaySchedule(
-          date,
-          type
-        );
-
-      const {
-        open,
-        close,
-        closed,
-        blockRule,
-      } = schedule;
-
-      if (closed) {
-        return res.json({
-          date,
-          serviceId,
-
-          bookingType:
-            type,
-
-          duration,
-
-          open:
-            open || "",
-
-          close:
-            close || "",
-
-          slots: [],
-        });
-      }
-
-      const bookings =
-        await getBookingsForDate(
-          date,
-          type
-        );
-
-      const slots =
-        [];
-
-      for (
-        let minute =
-          toMin(open);
-
-        minute +
-          duration <=
-        toMin(close);
-
-        minute += 15
-      ) {
-        const start =
-          fromMin(
-            minute
-          );
-
-        const end =
-          fromMin(
-            minute +
-              duration
-          );
-
-        const busy =
-          bookings.some(
-            (booking) =>
-              overlap(
-                start,
-                end,
-                booking.time,
-                getBookingEndTime(
-                  booking
-                )
-              )
-          );
-
-        if (busy) {
-          continue;
-        }
-
-        if (
-          isBlockedTime(
-            start,
-            end,
-            blockRule
-          )
-        ) {
-          continue;
-        }
-
-        slots.push(
-          start
-        );
-      }
-
-      return res.json({
-        date,
-        serviceId,
-
-        bookingType:
-          type,
-
-        duration,
-
-        open,
-        close,
-
-        slots,
-      });
-    } catch (error) {
-      console.error(
-        "Availability error:",
-        error
-      );
-
-      return res
-        .status(500)
-        .json({
-          error:
-            "Failed to load availability",
-        });
-    }
-  }
-);
-
-/* =====================================================
-   PUBLIC CREATE BOOKING
-===================================================== */
-
-app.post(
-  "/api/bookings",
-  async (req, res) => {
-    try {
-      const {
-        name,
-        phone,
-        email,
-
-        serviceId,
-        serviceName,
-        serviceCategory,
-
-        date,
-        time,
-
-        bookingType =
-          "regular",
-      } = req.body || {};
-
-      const required = [
-        "name",
-        "phone",
-        "email",
-        "serviceId",
-        "serviceName",
-        "serviceCategory",
-        "date",
-        "time",
-      ];
-
-      const missing =
-        required.filter(
-          (field) =>
-            !req.body?.[
-              field
-            ]
-        );
-
-      if (
-        missing.length
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              `Missing: ${missing.join(
-                ", "
-              )}`,
-          });
-      }
-
-      if (
-        ![
-          "regular",
-          "nails",
-        ].includes(
-          bookingType
-        )
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Invalid booking type",
-          });
-      }
-
-      const durationMinutes =
-        DURATION_BY_ID[
-          serviceId
-        ];
-
-      if (
-        !durationMinutes
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Invalid serviceId",
-          });
-      }
-
-      const endTime =
-        addMinutes(
-          time,
-          durationMinutes
-        );
-
-      const schedule =
-        await resolveDaySchedule(
-          date,
-          bookingType
-        );
-
-      if (
-        schedule.closed
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Store is closed on this date.",
-          });
-      }
-
-      if (
-        toMin(time) <
-          toMin(
-            schedule.open
-          ) ||
-        toMin(endTime) >
-          toMin(
-            schedule.close
-          )
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Selected time is outside store hours.",
-          });
-      }
-
-      if (
-        isBlockedTime(
-          time,
-          endTime,
-          schedule.blockRule
-        )
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Selected time is blocked.",
-          });
-      }
-
-      const conflict =
-        await hasBookingConflict(
-          date,
-          bookingType,
-          time,
-          endTime
-        );
-
-      if (conflict) {
-        return res
-          .status(409)
-          .json({
-            error:
-              "Time slot no longer available.",
-          });
-      }
-
-      const doc = {
-        name:
-          name.trim(),
-
-        phone:
-          phone.trim(),
-
-        email:
-          email.trim(),
-
-        serviceId,
-        serviceName,
-        serviceCategory,
-
-        bookingType,
-
-        date,
-        time,
-        endTime,
-
-        durationMinutes,
-
-        status:
-          "confirmed",
-      };
-
-      let booking;
-
-      if (useDb()) {
-        booking =
-          await Booking.create(
-            doc
-          );
-      } else {
-        booking = {
-          _id:
-            randomUUID(),
-
-          ...doc,
-
-          createdAt:
-            new Date(),
-
-          updatedAt:
-            new Date(),
-        };
-
-        DEV_BOOKINGS.push(
-          booking
-        );
-      }
-
-      sendBookingConfirmation(
-        booking
-      ).catch(
-        (error) => {
-          console.error(
-            "Email failed:",
-            error.message
-          );
-        }
-      );
-
-      return res
-        .status(201)
-        .json({
-          success: true,
-
-          booking,
-        });
-    } catch (error) {
-      console.error(
-        "Booking error:",
-        error
-      );
-
-      return res
-        .status(500)
-        .json({
-          error:
-            "Booking failed.",
-        });
-    }
-  }
-);
-
-/* =====================================================
-   ADMIN CREATE BOOKING
-===================================================== */
-
-app.post(
-  "/api/admin/bookings",
-  requireAdmin,
-  async (req, res) => {
-    try {
-      const {
-        name,
-        phone,
-
-        email = "",
-
-        serviceId,
-        serviceName,
-        serviceCategory,
-
-        date,
-        time,
-
-        bookingType =
-          "regular",
-      } = req.body || {};
-
-      const required = [
-        "name",
-        "phone",
-        "serviceId",
-        "serviceName",
-        "serviceCategory",
-        "date",
-        "time",
-      ];
-
-      const missing =
-        required.filter(
-          (field) =>
-            !req.body?.[
-              field
-            ]
-        );
-
-      if (
-        missing.length
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              `Missing: ${missing.join(
-                ", "
-              )}`,
-          });
-      }
-
-      if (
-        ![
-          "regular",
-          "nails",
-        ].includes(
-          bookingType
-        )
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Invalid booking type",
-          });
-      }
-
-      const durationMinutes =
-        DURATION_BY_ID[
-          serviceId
-        ];
-
-      if (
-        !durationMinutes
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Invalid serviceId",
-          });
-      }
-
-      const endTime =
-        addMinutes(
-          time,
-          durationMinutes
-        );
-
-      /*
-       * The admin booking form gets
-       * its times from /api/availability,
-       * but we still validate here
-       * to prevent accidental double
-       * bookings or stale slots.
-       */
-
-      const schedule =
-        await resolveDaySchedule(
-          date,
-          bookingType
-        );
-
-      if (
-        schedule.closed
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Store is closed on this date.",
-          });
-      }
-
-      if (
-        toMin(time) <
-          toMin(
-            schedule.open
-          ) ||
-        toMin(endTime) >
-          toMin(
-            schedule.close
-          )
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Selected time is outside store hours.",
-          });
-      }
-
-      if (
-        isBlockedTime(
-          time,
-          endTime,
-          schedule.blockRule
-        )
-      ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Selected time is blocked.",
-          });
-      }
-
-      const conflict =
-        await hasBookingConflict(
-          date,
-          bookingType,
-          time,
-          endTime
-        );
-
-      if (conflict) {
-        return res
-          .status(409)
-          .json({
-            error:
-              "Time slot no longer available.",
-          });
-      }
-
-      const doc = {
-        name:
-          name.trim(),
-
-        phone:
-          phone.trim(),
-
-        serviceId,
-
-        serviceName,
-
-        serviceCategory,
-
-        bookingType,
-
-        date,
-
-        time,
-
-        endTime,
-
-        durationMinutes,
-
-        status:
-          "confirmed",
-      };
-
-      if (
-        email.trim()
-      ) {
-        doc.email =
-          email.trim();
-      }
-
-      let booking;
-
-      if (useDb()) {
-        booking =
-          await Booking.create(
-            doc
-          );
-      } else {
-        booking = {
-          _id:
-            randomUUID(),
-
-          ...doc,
-
-          createdAt:
-            new Date(),
-
-          updatedAt:
-            new Date(),
-        };
-
-        DEV_BOOKINGS.push(
-          booking
-        );
-      }
-
-      if (
-        doc.email
-      ) {
-        sendBookingConfirmation(
-          booking
-        ).catch(
-          (error) => {
-            console.error(
-              "Email failed:",
-              error.message
-            );
-          }
-        );
-      }
-
-      return res
-        .status(201)
-        .json({
-          success: true,
-
-          booking,
-        });
-    } catch (error) {
-      console.error(
-        "Admin booking error:",
-        error
-      );
-
-      return res
-        .status(500)
-        .json({
-          error:
-            "Booking failed.",
-        });
-    }
-  }
-);
+      return res.status(409).json({error:"No eligible stylist is available at the selected time."});
+    });
+    bookingQueue=operation.catch(()=>{});
+    try{await operation;}catch(error){return res.status(error.status||500).json({error:error.status?error.message:"Booking failed."});}
+  };
+}
+app.post("/api/bookings",createAppointment(false));
+app.post("/api/admin/bookings",requireAdmin,createAppointment(true));
 
 /* =====================================================
    ADMIN CANCEL BOOKING
@@ -1860,9 +1165,7 @@ app.get(
             );
       }
 
-      return res.json(
-        rows
-      );
+      return res.json(rows.map(({slotKeys,...row})=>({...row,stylistId:bookingStylistId(row),stylistName:bookingStylistName(row)})));
     } catch (error) {
       console.error(
         "Admin bookings error:",
@@ -2696,6 +1999,8 @@ async function start() {
 
       SpecialRuleModelReady =
         true;
+      await Booking.init();
+      await initCatalog();
     } else {
       console.log(
         "No MONGO_URI — using memory storage"
@@ -2706,6 +2011,7 @@ async function start() {
       "MongoDB connection error:",
       error.message
     );
+    if (process.env.MONGO_URI) throw error;
   }
 
   await verifyEmailTransport()
@@ -2724,4 +2030,4 @@ async function start() {
   );
 }
 
-start();
+start().catch(error=>{console.error("Startup failed:",error.message);process.exit(1);});

@@ -6,9 +6,7 @@ import React, {
 
 import { useNavigate } from "react-router-dom";
 
-import {
-  servicesData,
-} from "../data/servicesData";
+import { useCatalog, offersService } from "../hooks/useCatalog";
 
 /* =====================================================
    API
@@ -23,51 +21,6 @@ const API =
 /* =====================================================
    SERVICES
 ===================================================== */
-
-const SERVICES = [
-  ...servicesData.women.map((service) => ({
-    id: service.id,
-    name: service.name,
-    category: "women",
-    bookingType: "regular",
-  })),
-
-  ...servicesData.men.map((service) => ({
-    id: service.id,
-    name: service.name,
-    category: "men",
-    bookingType: "regular",
-  })),
-
-  ...servicesData.waxing.map((service) => ({
-    id: service.id,
-    name: service.name,
-    category: "waxing",
-    bookingType: "regular",
-  })),
-
-  ...servicesData.coloring.map((service) => ({
-    id: service.id,
-    name: service.name,
-    category: "coloring",
-    bookingType: "regular",
-  })),
-
-  ...servicesData.nails.map((service) => ({
-    id: service.id,
-    name: service.name,
-    category: "nails",
-    bookingType: "nails",
-  })),
-];
-
-const SERVICE_BY_ID =
-  Object.fromEntries(
-    SERVICES.map((service) => [
-      service.id,
-      service,
-    ])
-  );
 
 /* =====================================================
    DATE HELPERS
@@ -319,6 +272,10 @@ function dayRuleSummary(
 ===================================================== */
 
 export default function Admin() {
+  const {services:SERVICES,stylists,error:catalogError} = useCatalog();
+  const SERVICE_BY_ID=useMemo(()=>Object.fromEntries(SERVICES.map(s=>[s.id,s])),[SERVICES]);
+  const [qStylist,setQStylist]=useState("any");
+  const [calendarStylist,setCalendarStylist]=useState("all");
   const navigate =
     useNavigate();
 
@@ -517,7 +474,7 @@ export default function Admin() {
     qServiceId,
     setQServiceId,
   ] = useState(
-    SERVICES[0]?.id || ""
+    ""
   );
 
   const [
@@ -539,6 +496,10 @@ export default function Admin() {
     qMsg,
     setQMsg,
   ] = useState("");
+
+  useEffect(()=>{if(!SERVICE_BY_ID[qServiceId]) setQServiceId(SERVICES[0]?.id||"");},[SERVICES,qServiceId,SERVICE_BY_ID]);
+  const quickStylists=stylists.filter(s=>offersService(s,SERVICE_BY_ID[qServiceId]));
+  const quickStylist=qStylist==="any"||quickStylists.some(s=>s.id===qStylist)?qStylist:"any";
 
   /* =====================================================
      AUTH CHECK
@@ -599,6 +560,7 @@ export default function Admin() {
         const booking of
         bookings
       ) {
+        if(calendarStylist!=="all" && booking.stylistId!==calendarStylist) continue;
         (
           map[
             booking.date
@@ -623,7 +585,7 @@ export default function Admin() {
       }
 
       return map;
-    }, [bookings]);
+    }, [bookings,calendarStylist]);
 
   const todaysList =
     bookingsByDate[
@@ -808,7 +770,7 @@ export default function Admin() {
      LOAD AVAILABILITY
   ===================================================== */
 
-  async function loadAvailability() {
+  async function loadAvailability(signal) {
     setQSlots([]);
     setQTime("");
 
@@ -834,19 +796,19 @@ export default function Admin() {
             qServiceId
           )}&bookingType=${encodeURIComponent(
             bookingType
-          )}`
+          )}&stylistId=${encodeURIComponent(quickStylist)}`, {signal}
         );
 
       const data =
         await response.json();
 
-      if (response.ok) {
+      if (response.ok && !signal?.aborted) {
         setQSlots(
           data.slots || []
         );
       }
     } catch {
-      setQSlots([]);
+      if(!signal?.aborted) setQSlots([]);
     }
   }
 
@@ -871,10 +833,12 @@ export default function Admin() {
   }, [monthAnchor]);
 
   useEffect(() => {
-    loadAvailability();
+    const controller=new AbortController();
+    loadAvailability(controller.signal);
+    return ()=>controller.abort();
   }, [
     qDate,
-    qServiceId,
+    qServiceId,quickStylist,SERVICE_BY_ID,
   ]);
 
   /* =====================================================
@@ -959,6 +923,7 @@ export default function Admin() {
 
         serviceId:
           qServiceId,
+        stylistId:quickStylist,
 
         serviceName:
           service.name,
@@ -1217,7 +1182,7 @@ export default function Admin() {
                     </div>
 
                     <div className="text-sm text-gray-600">
-                      {booking.serviceName}
+                      {booking.serviceName}<span className="block text-xs text-gray-500">{booking.stylistName}{booking.priceAtBooking ? " · "+booking.priceAtBooking : ""}</span>
                     </div>
 
                     <div className="mt-2 text-xs text-gray-500">
@@ -1356,7 +1321,7 @@ export default function Admin() {
                     <td className="py-2 pr-4">
                       {booking.serviceCategory}
                       {" / "}
-                      {booking.serviceName}
+                      {booking.serviceName}<span className="block text-xs text-gray-500">{booking.stylistName}{booking.priceAtBooking ? " · "+booking.priceAtBooking : ""}</span>
                     </td>
 
                     <td className="py-2 pr-4">
@@ -1820,7 +1785,8 @@ export default function Admin() {
               Admin
             </h1>
 
-            <div className="ml-auto flex gap-2">
+            <div className="ml-auto flex flex-wrap gap-2">
+              <button onClick={()=>navigate("/admin/catalog")} className="border px-3 py-2 rounded-lg bg-white">Manage stylists &amp; services</button>
 
               <button
                 type="button"
@@ -1876,6 +1842,12 @@ export default function Admin() {
 
       <div className="max-w-screen-xl mx-auto px-3 sm:px-6 py-6 space-y-6">
 
+        {catalogError && <p role="alert" className="text-red-700">{catalogError}</p>}
+        <label className="block bg-white rounded-xl shadow p-4 text-sm font-medium">Filter appointments by stylist
+          <select className="border rounded-lg p-2 ml-2" value={calendarStylist} onChange={e=>setCalendarStylist(e.target.value)}>
+            <option value="all">All stylists</option>
+            {[...new Map([...stylists,...bookings.map(b=>({id:b.stylistId,name:b.stylistName}))].filter(s=>s.id).map(s=>[s.id,s])).values()].map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
+          </select></label>
         {/* TODAY & TOMORROW */}
 
         <section className="bg-white rounded-xl shadow p-5">
@@ -2613,6 +2585,9 @@ export default function Admin() {
 
             </select>
 
+            <label className="sm:col-span-2 text-sm">Stylist<select className="block w-full border rounded-lg p-3" value={quickStylist} onChange={e=>{setQStylist(e.target.value);setQTime("");setQSlots([]);}}>
+              <option value="any">Any available stylist</option>{quickStylists.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
+            </select></label>
             <input
               type="date"
               value={

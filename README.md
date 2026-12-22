@@ -221,3 +221,57 @@ Your project is deployed on Render:
 * Customer account login
 * Dark mode / theme customization
 
+
+## Multi-stylist management (feature branch)
+
+The admin dashboard links to **Manage stylists & services** at `/admin/catalog`.
+Only authenticated administrators can create, edit or deactivate these records.
+Public `GET /api/catalog` provides active services and eligible stylist metadata.
+Prices are shared across stylists. Price text supports fixed rates and starting
+prices; booking records retain the price displayed when the appointment was made.
+
+### Migration and review before deployment
+
+- Back up the production MongoDB database and test this branch on a staging copy.
+- Startup seeds the existing service list and two reserved stylist IDs, `main`
+  (Heshw) and `nails` (Nail technician), without overwriting existing catalog
+  records. Old bookings without stylist IDs are interpreted by their existing
+  booking type: regular → main, nails → nails. No old booking is rewritten.
+- Main and nail schedules inherit existing salon hours until the administrator
+  explicitly configures their individual weekly schedules. Other stylists have
+  their own weekly hours and optional date-specific days off. Existing salon-wide
+  special closures and blocked time windows continue to apply.
+- Confirm newly bookable service durations before launch: men's color 60 min,
+  men's color + cut 90 min, Keratin 120 min and cut/highlight/root touch-up 240 min
+  were not defined in the original server's duration table. These are provisional.
+  The duplicate original `c7` ID is retained for deep conditioning, with a new
+  `c7-keratin` ID for Keratin. Prices are preserved as displayed in the original
+  website. Deactivating a service or stylist preserves historical appointments.
+- The backend creates a partial unique index on confirmed booking minute keys.
+  Existing bookings remain protected by database reads; new bookings cannot claim
+  overlapping minutes for the same stylist/date. If the database/index cannot
+  initialize when configured, the API fails startup rather than accepting bookings
+  in volatile memory.
+- Do not put real secrets in Git. Review the tracked environment files separately
+  and configure production secrets via the deployment provider. No environment
+  files are included in this feature patch.
+
+### Run tests
+
+```bash
+cd backend
+npm install
+node --test test/availability.test.js
+npm run dev
+# In another terminal:
+cd frontend
+npm install
+npm run build
+npm run dev
+```
+
+On staging, verify admin login, create/edit/deactivate a service, confirm prices
+on both public pages, add a stylist and working hours, book identical slots with
+two different stylists, reject overlapping appointments with one stylist, verify
+legacy appointment conflicts, cancel a booking and rebook its time, verify
+the confirmation email and compare historical appointments with the backup.

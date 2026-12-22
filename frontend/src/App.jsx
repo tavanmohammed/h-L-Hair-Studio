@@ -12,6 +12,7 @@ import Booking from "./pages/Booking.jsx";
 import StylistHeshw from "./pages/StylistHeshw.jsx";
 import AdminLogin from "./pages/AdminLogin.jsx";
 import Admin from "./pages/Admin.jsx";
+import AdminCatalog from "./pages/AdminCatalog.jsx";
 
 export default function App() {
   return (
@@ -36,6 +37,8 @@ export default function App() {
                 </AdminRoute>
               }
             />
+
+            <Route path="/admin/catalog" element={<AdminRoute><AdminCatalog /></AdminRoute>} />
 
             {/* 404 → home */}
             <Route path="*" element={<Home />} />
