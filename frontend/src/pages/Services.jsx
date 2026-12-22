@@ -1,6 +1,6 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
-import { servicesData } from "../data/servicesData";
+import { useCatalog } from "../hooks/useCatalog";
 import backgroundImage from "../assets/coloring1.jpg";
 
 const CATEGORIES = [
@@ -52,7 +52,7 @@ function Section({ id, title, items = [], showImages = true }) {
               </div>
             )}
 
-            {!showImages && (
+            {(!showImages || !s.img) && (
               <div className="p-6 bg-white rounded-3xl border border-gray-100">
                 <h3 className="text-lg font-semibold">{s.name}</h3>
                 <p className="text-pink-600 font-bold mt-2">{s.price}</p>
@@ -75,6 +75,8 @@ function Section({ id, title, items = [], showImages = true }) {
 }
 
 export default function Services() {
+  const {services, loading, error} = useCatalog();
+  const servicesData = Object.fromEntries(CATEGORIES.map(({href})=>[href.slice(1),services.filter(s=>s.category===href.slice(1))]));
   return (
     <div className="bg-white min-h-screen">
 
@@ -121,7 +123,7 @@ export default function Services() {
             key={label}
             className={`flex-1 min-w-[120px] py-5 text-center ${i < STATS.length - 1 ? "border-r border-gray-100" : ""}`}
           >
-            <div className="text-xl font-medium text-gray-900">{value}</div>
+            <div className="text-xl font-medium text-gray-900">{label==="Services" ? (loading?"…":services.length) : label==="Categories" ? Object.values(servicesData).filter(s=>s.length).length : value}</div>
             <div className="text-xs text-gray-400 mt-0.5">{label}</div>
           </div>
         ))}
@@ -129,6 +131,8 @@ export default function Services() {
 
       {/* SECTIONS */}
       <div className="pt-6">
+        {loading && <p className="text-center">Loading services…</p>}
+        {error && <p role="alert" className="text-center text-red-700">{error}</p>}
         <Section id="women"     title="Women's Services"           items={servicesData.women} />
         <Section id="men"       title="Men's Services"             items={servicesData.men} />
         <Section id="waxing"    title="Waxing Services"            items={servicesData.waxing} />

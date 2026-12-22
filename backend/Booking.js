@@ -2,6 +2,10 @@ import mongoose from "mongoose";
 
 const BookingSchema = new mongoose.Schema(
   {
+    stylistId: { type: String, index: true },
+    stylistName: String,
+    priceAtBooking: String,
+    slotKeys: { type: [String], default: undefined },
     name: {
       type: String,
       required: true,
@@ -82,6 +86,9 @@ const BookingSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+// A unique multikey index prevents overlapping new bookings from concurrent API instances.
+BookingSchema.index({slotKeys:1},{unique:true,partialFilterExpression:{status:"confirmed",slotKeys:{$exists:true}}});
 
 export default mongoose.models.Booking ||
   mongoose.model("Booking", BookingSchema);

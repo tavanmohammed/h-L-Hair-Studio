@@ -34,7 +34,7 @@ export default function BookWithHeshu() {
         </p>
 
         <Link
-          to="/booking"
+          to="/booking?stylist=main"
           className="inline-block mt-6 px-8 py-3 bg-white text-black rounded-full font-medium hover:bg-gray-200 transition"
         >
           Book Now

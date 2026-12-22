@@ -4,9 +4,8 @@ import {
   useState,
 } from "react";
 
-import {
-  servicesData,
-} from "../data/servicesData";
+import { useCatalog, offersService } from "../hooks/useCatalog";
+import { useSearchParams } from "react-router-dom";
 
 /* =====================================================
    API
@@ -24,48 +23,6 @@ const API =
 /* =====================================================
    SERVICES
 ===================================================== */
-
-const SERVICES = [
-  ...servicesData.women.map(
-    (service) => ({
-      ...service,
-      category: "women",
-      bookingType: "regular",
-    })
-  ),
-
-  ...servicesData.men.map(
-    (service) => ({
-      ...service,
-      category: "men",
-      bookingType: "regular",
-    })
-  ),
-
-  ...servicesData.waxing.map(
-    (service) => ({
-      ...service,
-      category: "waxing",
-      bookingType: "regular",
-    })
-  ),
-
-  ...servicesData.coloring.map(
-    (service) => ({
-      ...service,
-      category: "coloring",
-      bookingType: "regular",
-    })
-  ),
-
-  ...servicesData.nails.map(
-    (service) => ({
-      ...service,
-      category: "nails",
-      bookingType: "nails",
-    })
-  ),
-];
 
 /* =====================================================
    HELPERS
@@ -128,6 +85,9 @@ function formatTime(time) {
 ===================================================== */
 
 export default function Booking() {
+  const {services: SERVICES, stylists, loading: catalogLoading, error: catalogError} = useCatalog();
+  const [searchParams] = useSearchParams();
+  const [stylistId,setStylistId] = useState(searchParams.get("stylist") || "any");
   const categories =
     useMemo(
       () => [
@@ -138,7 +98,7 @@ export default function Booking() {
           )
         ),
       ],
-      []
+      [SERVICES]
     );
 
   const [
@@ -147,6 +107,8 @@ export default function Booking() {
   ] = useState(
     categories[0] || ""
   );
+
+  useEffect(()=>{if(!categories.includes(selectedCategory)) setSelectedCategory(categories[0]||"");},[categories,selectedCategory]);
 
   const [
     selectedServiceId,
@@ -214,7 +176,7 @@ export default function Booking() {
           service.category ===
           selectedCategory
       );
-    }, [selectedCategory]);
+    }, [selectedCategory, SERVICES]);
 
   const selectedService =
     useMemo(() => {
@@ -229,7 +191,10 @@ export default function Booking() {
               selectedServiceId
             )
       );
-    }, [selectedServiceId]);
+    }, [selectedServiceId, SERVICES]);
+
+  const availableStylists = stylists.filter(stylist=>offersService(stylist,selectedService));
+  const effectiveStylist = stylistId==="any" || availableStylists.some(s=>s.id===stylistId) ? stylistId : "any";
 
   /* =====================================================
      CATEGORY CHANGE
@@ -247,6 +212,7 @@ export default function Booking() {
   ===================================================== */
 
   useEffect(() => {
+    const controller = new AbortController();
     async function loadAvailability() {
       setAvailableSlots([]);
       setSelectedTime("");
@@ -257,6 +223,7 @@ export default function Booking() {
         !selectedDate ||
         !selectedService
       ) {
+        setLoadingSlots(false);
         return;
       }
 
@@ -279,7 +246,7 @@ export default function Booking() {
               serviceId
             )}&bookingType=${encodeURIComponent(
               bookingType
-            )}`
+            )}&stylistId=${encodeURIComponent(effectiveStylist)}`, {signal:controller.signal}
           );
 
         const data =
@@ -292,6 +259,7 @@ export default function Booking() {
           );
         }
 
+        if(controller.signal.aborted) return;
         const slots =
           data.slots || [];
 
@@ -307,6 +275,7 @@ export default function Booking() {
           );
         }
       } catch (error) {
+        if(controller.signal.aborted) return;
         console.error(
           "Availability error:",
           error
@@ -319,14 +288,16 @@ export default function Booking() {
             "Unable to load available times."
         );
       } finally {
-        setLoadingSlots(false);
+        if(!controller.signal.aborted) setLoadingSlots(false);
       }
     }
 
     loadAvailability();
+    return ()=>controller.abort();
   }, [
     selectedDate,
     selectedService,
+    effectiveStylist,
   ]);
 
   /* =====================================================
@@ -435,6 +406,7 @@ export default function Booking() {
           formData.email.trim(),
 
         serviceId,
+        stylistId: effectiveStylist,
 
         serviceName:
           selectedService.name,
@@ -482,7 +454,7 @@ export default function Booking() {
       }
 
       setSuccessMessage(
-        "Your appointment has been confirmed! A confirmation email will be sent to you."
+        "Your appointment with " + data.booking.stylistName + " has been confirmed! A confirmation email will be sent to you."
       );
 
       setSelectedServiceId("");
@@ -596,6 +568,8 @@ export default function Booking() {
 
             </div>
 
+            {catalogLoading && <p className="mt-4 text-sm">Loading services…</p>}
+            {catalogError && <p role="alert" className="mt-4 text-red-700">{catalogError}</p>}
             {/* SERVICES */}
 
             <div className="mt-6">
@@ -775,6 +749,15 @@ export default function Booking() {
 
               </div>
 
+              <label className="block text-sm font-medium text-[#4f4f4f]">
+                Preferred stylist
+                <select value={effectiveStylist} disabled={!selectedService} onChange={e=>{setStylistId(e.target.value);setSelectedTime("");setAvailableSlots([]);}}
+                  className="mt-2 w-full rounded-xl border border-gray-300 bg-white px-4 py-3">
+                  <option value="any">Any available stylist</option>
+                  {availableStylists.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
+                {selectedService && !availableStylists.length && <span className="block text-red-700 mt-2">No stylist is currently assigned to this service.</span>}
+              </label>
               {/* DATE */}
 
               <div>
@@ -815,11 +798,7 @@ export default function Booking() {
                 />
 
                 <p className="mt-2 text-sm text-[#6a6a6a]">
-                  Monday is normally
-                  closed. Special Monday
-                  openings will appear
-                  automatically when
-                  available.
+                  Available times reflect the selected stylist’s schedule.
                 </p>
 
               </div>

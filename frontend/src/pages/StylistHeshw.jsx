@@ -27,7 +27,7 @@ export default function StylistHeshw() {
 
 
         <div className="flex flex-wrap gap-3">
-          <Link to="/book" className="bg-black text-white px-6 py-3 rounded-lg hover:opacity-80">
+          <Link to="/booking?stylist=main" className="bg-black text-white px-6 py-3 rounded-lg hover:opacity-80">
             Book with Heshw
           </Link>
           <Link to="/services" className="border border-black px-6 py-3 rounded-lg hover:bg-black hover:text-white">
